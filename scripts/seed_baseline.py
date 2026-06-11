@@ -42,9 +42,10 @@ def main():
             mins = max(0.0, base + wiggle(d * 7 + hash(act) % 100, base * 0.1))
             rows.append([person, day, act, mins])
 
-    # today: inject a clear anomaly — bathroom time 2.5x normal (UTI / decline signal)
+    # today: inject anomalies — bathroom 2.5x (UTI signal), in_bed 0.7x (restless night)
+    MULTIPLIERS = {"bathroom": 2.5, "in_bed": 0.7}
     for act, base in NORMAL.items():
-        mins = base * (2.5 if act == "bathroom" else 1.0)
+        mins = base * MULTIPLIERS.get(act, 1.0)
         rows.append([person, today, act, mins])
 
     ch_client().insert(
