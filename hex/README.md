@@ -44,8 +44,16 @@ ORDER BY abs(z) DESC
 → table or bar; highlight rows where `abs(z) > 2` in red. THIS is the slide you
 talk over: "bathroom time up, z-score 4 — that's the signal that predicts a hospitalization."
 
-## Cell 4 (optional) — live alert feed (Postgres or ClickHouse)
-Show the `alerts` table so the fall alert appears live during the webcam demo.
+## Cell 4 (optional) — live alert feed
+```sql
+SELECT ts, person_id, kind, severity, message
+FROM vigil.alerts
+WHERE person_id = {{person}}
+ORDER BY ts DESC
+LIMIT 20
+```
+Table cell. Conditional format: `severity = 'alert'` → red. Populates when fall
+demo or anomaly cron fires; empty by default.
 
 ## Demo tip
 Add a Hex **input parameter** `person` (default = `eleanor`) so every cell is

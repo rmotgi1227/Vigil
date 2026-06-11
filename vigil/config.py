@@ -24,6 +24,7 @@ class Settings:
     pg_user: str = os.getenv("PG_USER", "vigil")
     pg_password: str = os.getenv("PG_PASSWORD", "vigil")
     pg_database: str = os.getenv("PG_DATABASE", "vigil")
+    pg_sslmode: str = os.getenv("PG_SSLMODE", "prefer")
 
     # Claude
     anthropic_key: str = os.getenv("ANTHROPIC_API_KEY", "")

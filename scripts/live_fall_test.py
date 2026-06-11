@@ -14,17 +14,22 @@ torso angle + plunge magnitude, FPS, and a red "FALL DETECTED" banner (~2s) on e
 Keys:  q quit · r reset · [ looser · ] tighter · space pause (video) · l toggle loop
 """
 import argparse
+import os
 import pathlib
 import sys
 import time
 
 import cv2
+import requests
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 
 import mediapipe as mp                                   # noqa: E402
 from vigil.cv import extract_pose, pose_features, classify_activity  # noqa: E402
 from vigil.fall import FallDetector, FallConfig          # noqa: E402
+from vigil.alerts import maybe_alert                     # noqa: E402
+from vigil.events import Event                           # noqa: E402
+from vigil.config import settings                        # noqa: E402
 
 DRAW = mp.solutions.drawing_utils
 STYLE = mp.solutions.drawing_styles
@@ -35,6 +40,8 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--video", help="path to a recorded clip; omit to use the webcam")
     ap.add_argument("--loop", action="store_true", help="loop the video file")
+    ap.add_argument("--location", default="living_room", help="room label for the alert")
+    ap.add_argument("--no-alert", action="store_true", help="disable writing alerts to ClickHouse")
     args = ap.parse_args()
 
     is_video = bool(args.video)
@@ -46,6 +53,7 @@ def main():
     det = FallDetector(cfg)
     prev_cx = None
     fall_banner_until = 0.0
+    last_alert_at = 0.0   # dedup window so one fall != many alert rows
     last_t = time.monotonic()
     fps = 0.0
     paused = False
@@ -80,6 +88,39 @@ def main():
             if out["fall"]:
                 fall_banner_until = wall + 2.0
                 print(f"  ⚠️  FALL  conf={out['confidence']}  drop={out['drop']}  angle={out['torso_angle']}")
+                if not args.no_alert and wall - last_alert_at > 10.0:
+                    last_alert_at = wall
+                    try:
+                        ev = Event.now(
+                            person_id=settings.person_id,
+                            camera_id=settings.camera_id,
+                            activity="fall",
+                            location=args.location,
+                            confidence=float(out["confidence"]),
+                            is_fall=True,
+                            caption="Person has fallen on the floor",
+                        )
+                        if maybe_alert(ev):
+                            print(f"  → alert written to ClickHouse ({args.location})")
+                            tok = os.environ.get("HEX_API_TOKEN")
+                            proj = os.environ.get("HEX_PROJECT_ID")
+                            if tok and proj:
+                                try:
+                                    rr = requests.post(
+                                        f"https://app.hex.tech/api/v1/project/{proj}/run",
+                                        headers={"Authorization": f"Bearer {tok}",
+                                                 "Content-Type": "application/json"},
+                                        json={"updatePublishedResults": True},
+                                        timeout=10,
+                                    )
+                                    if rr.ok:
+                                        print("  → Hex published app refresh triggered")
+                                    else:
+                                        print(f"  [hex] {rr.status_code} {rr.text[:120]}")
+                                except Exception as he:
+                                    print(f"  [hex] trigger failed: {he}")
+                    except Exception as exc:
+                        print(f"  [alert] failed: {exc}")
 
             disp = frame.copy()
             if landmarks is not None:
