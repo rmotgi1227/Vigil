@@ -1,43 +1,52 @@
 """Ingest: turn video (dataset clips OR live webcam) into events in the DB.
 
+Both paths drive the same `VisionStream`, so the temporal fall detector behaves
+identically on real datasets and on the live demo.
+
 Usage:
     python -m vigil.ingest --video data/urfd/fall-01.mp4 --location living_room
-    python -m vigil.ingest --webcam                       # live demo
-    python -m vigil.ingest --dir data/urfd --location living_room   # whole dataset
+    python -m vigil.ingest --webcam                                # live demo
+    python -m vigil.ingest --dir data/urfd --location living_room  # whole dataset
 
-The dataset path is what makes us "grounded in real data" — run this over
-UR Fall / Le2i / Toyota Smarthome clips to populate ClickHouse with REAL behavior.
+Timestamps:
+  - video  → derived from the clip's own position (so fall timing is correct
+             regardless of how fast we process frames)
+  - webcam → time.monotonic()
 """
 from __future__ import annotations
 import argparse
 import glob
 import os
+import time
 
 import cv2
 from tqdm import tqdm
 
-from . import cv as vcv
 from .config import settings
+from .cv import VisionStream
 from .db import write_events
 from .alerts import maybe_alert
 
-SAMPLE_EVERY = 5          # process every Nth frame (speed; ~6fps from 30fps)
-BATCH = 64                # flush to DB in batches
+SAMPLE_EVERY = 3          # process every Nth frame (speed)
+BATCH = 64
 
 
-def ingest_video(path: str, *, location: str = "unknown",
+def ingest_video(path: str, *, location: str = "living_room",
                  person_id: str | None = None, sample_every: int = SAMPLE_EVERY) -> int:
     cap = cv2.VideoCapture(path)
+    fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
+    stream = VisionStream(person_id=person_id, location=location)
     batch, total, i = [], 0, 0
     while True:
         ok, frame = cap.read()
         if not ok:
             break
         if i % sample_every == 0:
-            e = vcv.frame_to_event(frame, person_id=person_id, location=location)
-            if e:
-                batch.append(e)
-                maybe_alert(e)
+            ts = (cap.get(cv2.CAP_PROP_POS_MSEC) / 1000.0) or (i / fps)
+            ev, _ = stream.process(frame, ts)
+            if ev:
+                batch.append(ev)
+                maybe_alert(ev)
                 if len(batch) >= BATCH:
                     write_events(batch); total += len(batch); batch = []
         i += 1
@@ -48,23 +57,29 @@ def ingest_video(path: str, *, location: str = "unknown",
 
 
 def ingest_webcam(*, location: str = "living_room", person_id: str | None = None):
-    """Live demo loop. Press 'q' to stop. Fires fall alerts in real time."""
+    """Live loop. Press 'q' to stop. Fires fall alerts in real time.
+
+    For threshold TUNING with a skeleton overlay, use scripts/live_fall_test.py
+    instead — this one writes to the DB for the real demo.
+    """
     cap = cv2.VideoCapture(0)
-    batch = []
-    print("[vigil] webcam live — do something in frame. Fake a fall to trigger an alert. 'q' to quit.")
-    i = 0
+    stream = VisionStream(person_id=person_id, location=location)
+    batch, i = [], 0
+    print("[vigil] webcam live — move around; fake a fall to trigger an alert. 'q' to quit.")
     while True:
         ok, frame = cap.read()
         if not ok:
             break
         if i % SAMPLE_EVERY == 0:
-            e = vcv.frame_to_event(frame, person_id=person_id, location=location)
-            if e:
-                batch.append(e)
-                if maybe_alert(e):
-                    print(f"  ⚠️  ALERT: {e.activity} @ {e.ts:%H:%M:%S}")
+            ev, dbg = stream.process(frame, time.monotonic())
+            if ev:
+                batch.append(ev)
+                if maybe_alert(ev):
+                    print(f"  ⚠️  ALERT: fall @ conf {ev.confidence}")
                 if len(batch) >= 8:
                     write_events(batch); batch = []
+            cv2.putText(frame, dbg.get("state", ""), (10, 30),
+                        cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 255, 0), 2)
         cv2.imshow("Vigil — live", frame)
         if cv2.waitKey(1) & 0xFF == ord("q"):
             break

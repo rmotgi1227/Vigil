@@ -1,6 +1,7 @@
 # --- CV ---
 ultralytics>=8.3        # YOLO person/object detection
-mediapipe>=0.10         # pose estimation (fall + activity)
+mediapipe==0.10.21      # pose estimation; 0.10.35 DROPPED the solutions API — keep this pin
+                        # also: build the venv on Python 3.12 (mediapipe/torch have no 3.14 wheels)
 open-clip-torch>=2.24   # CLIP embeddings for semantic search
 opencv-python>=4.10
 numpy>=1.26
