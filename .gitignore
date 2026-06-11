@@ -1,0 +1,26 @@
+# env / secrets
+.env
+*.local
+
+# python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+*.egg-info/
+
+# data (datasets are big — never commit)
+data/
+*.mp4
+*.avi
+*.mkv
+clips/
+
+# models
+*.pt
+*.onnx
+weights/
+
+# os
+.DS_Store
+_persist_test.txt

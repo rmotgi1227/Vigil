@@ -1,0 +1,18 @@
+# --- CV ---
+ultralytics>=8.3        # YOLO person/object detection
+mediapipe>=0.10         # pose estimation (fall + activity)
+open-clip-torch>=2.24   # CLIP embeddings for semantic search
+opencv-python>=4.10
+numpy>=1.26
+
+# --- data layer ---
+clickhouse-connect>=0.7  # ClickHouse Cloud client
+psycopg[binary]>=3.2     # Postgres (OLTP)
+
+# --- agent ---
+anthropic>=0.40          # Claude: NL query + narration
+
+# --- utils ---
+python-dotenv>=1.0
+pydantic>=2.8
+tqdm>=4.66
