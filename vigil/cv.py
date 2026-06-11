@@ -156,6 +156,15 @@ class VisionStream:
         fall_out = self.fall.update(feat)
 
         if not feat.visible:
+            # Off-frame fall: pose is gone but the detector confirmed a fall
+            # (you dropped out of view). Still emit an Event so the alert fires.
+            if fall_out["fall"]:
+                ev = Event.now(
+                    person_id=self.person_id, camera_id=self.camera_id,
+                    activity="fall", location=self.location,
+                    confidence=max(fall_out["confidence"], 0.6), is_fall=True,
+                )
+                return ev, {**fall_out, "activity": "fall", "landmarks": None}
             return None, {**fall_out, "activity": "unknown", "landmarks": None}
 
         moving = (self._prev_cx is not None

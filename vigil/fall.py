@@ -6,12 +6,19 @@ down" detection confuses sitting / bending / lounging with falls and misses the
 transition entirely. This tracks the trajectory over a sliding time window and
 debounces so each fall fires exactly once.
 
+It also handles the OFF-FRAME case: with a low/desk camera you often drop out of
+view as you hit the floor, so `ON_GROUND` is never seen. If you were mid-fall (a
+plunge was detected) the instant before your pose vanished — and you stay gone —
+that counts as a fall too. Merely WALKING out of frame stays `UPRIGHT` with no
+plunge, so it does not trigger.
+
 Pure Python, CPU, no training. Feed it `PoseFeatures` per frame; it returns the
 current state and whether a fall fired this frame.
 
 State machine:
     UPRIGHT ──(rapid drop)──► FALLING ──(lands horizontal & low)──► ON_GROUND
        ▲                          │                                    │
+       │                          └─(pose vanishes & stays gone)──► FALL (off-frame)
        └──────── stands ──────────┴───────── sustained ≥ ground_sustain┘
                                                       │
                                                   FALL fires (once, then cooldown)
@@ -48,6 +55,9 @@ class FallConfig:
     cooldown_s: float = 8.0          # don't re-fire within this window
     stand_angle: float = 35.0        # torso this vertical ⇒ back upright
     history_s: float = 2.0           # sliding-window length
+    # off-frame ("fell out of view") detection
+    offframe_drop: float = 0.15      # a plunge this big just before vanishing ⇒ suspect a fall
+    lost_fall_s: float = 1.0         # ...and the pose must stay gone this long to CONFIRM
 
 
 class FallDetector:
@@ -59,11 +69,15 @@ class FallDetector:
         self.state = State.UPRIGHT
         self._ground_since: float | None = None
         self._last_fall_ts: float = -1e9
+        self._lost_since: float | None = None   # when the pose first disappeared
+        self._last_drop: float = 0.0            # plunge magnitude at last visible frame
 
     def reset(self):
         self.window.clear()
         self.state = State.UPRIGHT
         self._ground_since = None
+        self._lost_since = None
+        self._last_drop = 0.0
 
     def _trim(self, now: float):
         while self.window and now - self.window[0].ts > self.cfg.history_s:
@@ -84,15 +98,35 @@ class FallDetector:
         self.window.append(f)
         self._trim(f.ts)
 
+        # ── No pose this frame: check the OFF-FRAME (fell out of view) case ──
         if not f.visible:
+            suspect = (self.state in (State.FALLING, State.ON_GROUND)
+                       or self._last_drop >= self.cfg.offframe_drop)
+            if suspect:
+                if self._lost_since is None:
+                    self._lost_since = f.ts
+                lost_for = f.ts - self._lost_since
+                if (lost_for >= self.cfg.lost_fall_s
+                        and f.ts - self._last_fall_ts >= self.cfg.cooldown_s):
+                    self._last_fall_ts = f.ts
+                    self.state = State.ON_GROUND
+                    conf = max(0.6, min(1.0, 0.55 + self._last_drop))
+                    return {"state": self.state.value, "fall": True,
+                            "confidence": round(conf, 2), "drop": round(self._last_drop, 3),
+                            "torso_angle": 0.0, "offframe": True}
+            else:
+                self._lost_since = None
             return {"state": self.state.value, "fall": False, "confidence": 0.0,
-                    "drop": 0.0, "torso_angle": 0.0}
+                    "drop": 0.0, "torso_angle": 0.0, "offframe": False}
 
+        # ── Pose visible: original plunge → horizontal → on-ground logic ──
+        self._lost_since = None
         horizontal = f.torso_angle >= self.cfg.horizontal_angle or f.aspect >= 1.2
         on_ground = horizontal and f.centroid_y >= self.cfg.ground_centroid
         upright = (f.torso_angle <= self.cfg.stand_angle
                    and f.centroid_y < self.cfg.ground_centroid)
         drop = self._max_drop(f.ts)
+        self._last_drop = drop            # remembered in case the pose vanishes next frame
         fired, conf = False, 0.0
 
         if self.state == State.UPRIGHT:
@@ -120,4 +154,5 @@ class FallDetector:
                     conf = max(0.6, min(1.0, 0.5 + drop + (f.torso_angle - 50) / 200))
 
         return {"state": self.state.value, "fall": fired, "confidence": round(conf, 2),
-                "drop": round(drop, 3), "torso_angle": round(f.torso_angle, 1)}
+                "drop": round(drop, 3), "torso_angle": round(f.torso_angle, 1),
+                "offframe": False}
