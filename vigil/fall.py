@@ -43,6 +43,8 @@ class PoseFeatures:
     torso_angle: float   # degrees from vertical: 0 = upright, 90 = horizontal
     aspect: float        # person bbox width/height; > ~1.2 ≈ lying down
     visible: bool        # was a pose detected this frame?
+    torso_visible: bool = True   # are BOTH shoulders AND hips in view? (False when
+                                 # sitting at a desk with hips cut off → don't trust aspect)
 
 
 @dataclass
@@ -50,6 +52,7 @@ class FallConfig:
     drop_delta: float = 0.18         # normalized centroid plunge that counts as a fall
     drop_window_s: float = 0.9       # ...measured within this many seconds
     horizontal_angle: float = 50.0   # torso angle (deg) considered horizontal
+    horizontal_aspect: float = 1.3   # OR body box this wide ⇒ horizontal (only if torso visible)
     ground_centroid: float = 0.55    # centroid below this (= lower in frame) ⇒ on ground
     ground_sustain_s: float = 1.2    # must stay down this long to CONFIRM (rules out sitting)
     cooldown_s: float = 8.0          # don't re-fire within this window
@@ -121,8 +124,13 @@ class FallDetector:
 
         # ── Pose visible: original plunge → horizontal → on-ground logic ──
         self._lost_since = None
-        horizontal = f.torso_angle >= self.cfg.horizontal_angle or f.aspect >= 1.2
-        on_ground = horizontal and f.centroid_y >= self.cfg.ground_centroid
+        # Horizontal by torso ANGLE always; by aspect only when the full torso is in
+        # view (a desk-cropped upper body has a wide aspect but is NOT lying down).
+        horizontal = (f.torso_angle >= self.cfg.horizontal_angle
+                      or (f.torso_visible and f.aspect >= self.cfg.horizontal_aspect))
+        # Only trust "on ground" when we can actually see the torso (shoulders + hips).
+        on_ground = (horizontal and f.centroid_y >= self.cfg.ground_centroid
+                     and f.torso_visible)
         upright = (f.torso_angle <= self.cfg.stand_angle
                    and f.centroid_y < self.cfg.ground_centroid)
         drop = self._max_drop(f.ts)

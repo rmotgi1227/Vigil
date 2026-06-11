@@ -69,9 +69,16 @@ def pose_features(landmarks, ts: float) -> PoseFeatures:
     import mediapipe as mp
     if landmarks is None:
         return PoseFeatures(ts=ts, centroid_y=0.0, centroid_x=0.0,
-                            torso_angle=0.0, aspect=0.0, visible=False)
+                            torso_angle=0.0, aspect=0.0, visible=False,
+                            torso_visible=False)
     P = mp.solutions.pose.PoseLandmark
     lm = landmarks.landmark
+
+    # full torso = both shoulders AND both hips confidently in view
+    torso_visible = all(
+        lm[i].visibility > 0.5
+        for i in (P.LEFT_SHOULDER, P.RIGHT_SHOULDER, P.LEFT_HIP, P.RIGHT_HIP)
+    )
 
     sh_x = (lm[P.LEFT_SHOULDER].x + lm[P.RIGHT_SHOULDER].x) / 2
     sh_y = (lm[P.LEFT_SHOULDER].y + lm[P.RIGHT_SHOULDER].y) / 2
@@ -98,6 +105,7 @@ def pose_features(landmarks, ts: float) -> PoseFeatures:
         torso_angle=torso_angle,
         aspect=aspect,
         visible=True,
+        torso_visible=torso_visible,
     )
 
 
