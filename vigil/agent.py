@@ -15,7 +15,7 @@ import anthropic
 from .config import settings
 from .db import ch_client
 
-MODEL = "claude-opus-4-8"   # latest; swap to claude-sonnet-4-6 for speed if needed
+MODEL = "claude-sonnet-4-20250514"
 
 SCHEMA_DOC = """
 ClickHouse tables (database `vigil`):
