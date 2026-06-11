@@ -78,14 +78,7 @@ def _get_escalation_contacts(person_id: str) -> dict[str, dict]:
 
 def _build_initial_twiml(summary: str, person_id: str) -> str:
     contacts = _get_escalation_contacts(person_id)
-
-    menu_lines = [
-        "Press 1 to acknowledge.",
-    ]
-    for digit, info in contacts.items():
-        menu_lines.append(f"Press {digit} to be connected to {info['name']}.")
-    menu_lines.append("Press 3 to notify emergency services.")
-    menu_speech = " ".join(menu_lines)
+    neighbor_name = contacts.get("2", {}).get("name", "a neighbor")
 
     action_url = f"{TWIML_BASE_URL}/twiml/escalate?person_id={urllib.parse.quote(person_id)}"
 
@@ -94,12 +87,15 @@ def _build_initial_twiml(summary: str, person_id: str) -> str:
         "<Say voice='Polly.Joanna'>"
         "This is an urgent alert from Vigil, your AI care guardian. "
         f"{summary} "
-        f"{menu_speech}"
+        "Would you like to handle this yourself, or get additional help? "
+        "Press 1 if you are acknowledging the situation and heading over now. "
+        f"Press 2 to forward this alert and connect to {neighbor_name}. "
+        "Press 3 to notify emergency services. "
+        "Please make your selection now."
         "</Say>"
         f"<Gather numDigits='1' timeout='15' action='{action_url}'>"
-        "<Say voice='Polly.Joanna'>Please press a key now.</Say>"
         "</Gather>"
-        "<Say voice='Polly.Joanna'>No response received. Stay safe.</Say>"
+        "<Say voice='Polly.Joanna'>We did not receive a response. Please check on your loved one immediately.</Say>"
         "</Response>"
     )
 
@@ -108,7 +104,11 @@ def _build_escalate_twiml(digit: str, person_id: str) -> str:
     if digit == "1":
         return (
             "<Response>"
-            "<Say voice='Polly.Joanna'>Alert acknowledged. Help is on the way. Thank you.</Say>"
+            "<Say voice='Polly.Joanna'>"
+            "Got it. You have acknowledged the situation. "
+            "Please get to your loved one as quickly as possible. "
+            "Vigil will continue monitoring. Stay safe."
+            "</Say>"
             "</Response>"
         )
 
