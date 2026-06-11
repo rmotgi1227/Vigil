@@ -22,7 +22,7 @@ def ch_client():
         username=settings.ch_user,
         password=settings.ch_password,
         database=settings.ch_database,
-        secure=True,
+        secure=settings.ch_secure,
     )
 
 

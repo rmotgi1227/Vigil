@@ -14,6 +14,9 @@ class Settings:
     ch_user: str = os.getenv("CLICKHOUSE_USER", "default")
     ch_password: str = os.getenv("CLICKHOUSE_PASSWORD", "")
     ch_database: str = os.getenv("CLICKHOUSE_DATABASE", "vigil")
+    # TLS: required for ClickHouse Cloud (port 8443); set false for a local
+    # plain-HTTP server (port 8123).
+    ch_secure: bool = os.getenv("CLICKHOUSE_SECURE", "true").lower() in ("1", "true", "yes")
 
     # Postgres
     pg_host: str = os.getenv("PG_HOST", "localhost")
