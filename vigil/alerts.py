@@ -12,13 +12,26 @@ from .db import pg_conn, ch_client
 
 
 def _record_alert(person_id: str, kind: str, severity: str, message: str, ts: datetime):
-    with pg_conn() as conn, conn.cursor() as cur:
-        cur.execute(
-            """INSERT INTO alerts (person_id, ts, kind, severity, message)
-               VALUES (%s,%s,%s,%s,%s)""",
-            (person_id, ts, kind, severity, message),
-        )
-        conn.commit()
+    """Write alert to ClickHouse (primary), best-effort mirror to Postgres.
+
+    ClickHouse is the source of truth for the demo path (Hex + agent both read
+    from it). Postgres mirror is optional — if PG is down, the alert still
+    fires; we just log and move on.
+    """
+    ch_client().insert(
+        "alerts", [[person_id, ts, kind, severity, message]],
+        column_names=["person_id", "ts", "kind", "severity", "message"],
+    )
+    try:
+        with pg_conn() as conn, conn.cursor() as cur:
+            cur.execute(
+                """INSERT INTO alerts (person_id, ts, kind, severity, message)
+                   VALUES (%s,%s,%s,%s,%s)""",
+                (person_id, ts, kind, severity, message),
+            )
+            conn.commit()
+    except Exception as e:
+        print(f"[alerts] PG mirror failed (non-fatal): {e}")
 
 
 def maybe_alert(e: Event) -> bool:
