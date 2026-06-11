@@ -73,6 +73,9 @@ def insert_postgres(events: Iterable[Event]) -> int:
 
 
 def write_events(events: list[Event]) -> None:
-    """The full OLTP→OLAP path: land in Postgres, mirror to ClickHouse."""
-    insert_postgres(events)        # OLTP
-    insert_clickhouse(events)      # OLAP
+    """OLAP first (demo spine), best-effort OLTP mirror to Postgres."""
+    insert_clickhouse(events)      # OLAP — source of truth for demo
+    try:
+        insert_postgres(events)    # OLTP — non-fatal if PG down
+    except Exception as e:
+        print(f"[db] PG mirror failed (non-fatal): {str(e)[:100]}")

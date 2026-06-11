@@ -19,7 +19,7 @@ import numpy as np
 
 from .config import settings
 from .events import Event
-from .fall import FallDetector, FallConfig, PoseFeatures
+from .fall import FallDetector, FallConfig, KneelDetector, KneelConfig, PoseFeatures
 
 # Lazy singletons -------------------------------------------------------------
 _yolo = None
@@ -40,7 +40,7 @@ def _get_pose():
     global _pose
     if _pose is None:
         import mediapipe as mp
-        _pose = mp.solutions.pose.Pose(model_complexity=1,
+        _pose = mp.solutions.pose.Pose(model_complexity=0,
                                        min_detection_confidence=0.5,
                                        min_tracking_confidence=0.5)
     return _pose
@@ -98,6 +98,13 @@ def pose_features(landmarks, ts: float) -> PoseFeatures:
     else:
         aspect = 0.0
 
+    legs_visible = all(
+        lm[i].visibility > 0.5
+        for i in (P.LEFT_KNEE, P.RIGHT_KNEE, P.LEFT_ANKLE, P.RIGHT_ANKLE)
+    )
+    knee_y = float((lm[P.LEFT_KNEE].y + lm[P.RIGHT_KNEE].y) / 2)
+    ankle_y = float((lm[P.LEFT_ANKLE].y + lm[P.RIGHT_ANKLE].y) / 2)
+
     return PoseFeatures(
         ts=ts,
         centroid_y=float((sh_y + hip_y) / 2),
@@ -106,11 +113,15 @@ def pose_features(landmarks, ts: float) -> PoseFeatures:
         aspect=aspect,
         visible=True,
         torso_visible=torso_visible,
+        knee_y=knee_y,
+        ankle_y=ankle_y,
+        legs_visible=legs_visible,
     )
 
 
 def classify_activity(features: PoseFeatures, moving: bool) -> str:
-    """Instantaneous activity from pose. Smoothed by VisionStream over a window."""
+    """Instantaneous pose-only activity. Refined with location/duration context
+    later in VisionStream._refine_activity (sitting+kitchen ⇒ eating, etc.)."""
     if not features.visible:
         return "unknown"
     if features.torso_angle >= 50 or features.aspect >= 1.2:
@@ -118,6 +129,22 @@ def classify_activity(features: PoseFeatures, moving: bool) -> str:
     if features.centroid_y >= 0.6:           # low hips, upright torso ⇒ seated
         return "sitting"
     return "walking" if moving else "standing"
+
+
+# Location-aware refinement: lift the pose-only label to a richer behavioral
+# tag using the known camera location. Used by VisionStream after the per-frame
+# pose classification + temporal smoothing.
+_LOCATION_REFINEMENT = {
+    ("sitting",  "kitchen"):     "eating",
+    ("sitting",  "dining_room"): "eating",
+    ("lying",    "bedroom"):     "in_bed",
+    ("lying",    "living_room"): "resting",
+    ("walking",  "kitchen"):     "cooking",   # moving in the kitchen ≠ eating
+}
+
+
+def refine_activity(pose_label: str, location: str) -> str:
+    return _LOCATION_REFINEMENT.get((pose_label, location), pose_label)
 
 
 # ── Embedding (CLIP) ─────────────────────────────────────────────────────────
@@ -140,13 +167,16 @@ class VisionStream:
 
     def __init__(self, *, person_id: str | None = None, camera_id: str | None = None,
                  location: str = "living_room", embed_every: int = 15,
-                 fall_config: FallConfig | None = None, move_thresh: float = 0.03):
+                 fall_config: FallConfig | None = None,
+                 kneel_config: KneelConfig | None = None,
+                 move_thresh: float = 0.03):
         self.person_id = person_id or settings.person_id
         self.camera_id = camera_id or settings.camera_id
         self.location = location
         self.embed_every = embed_every
         self.move_thresh = move_thresh
         self.fall = FallDetector(fall_config)
+        self.kneel = KneelDetector(kneel_config)
         self._act_hist: deque[str] = deque(maxlen=7)
         self._prev_cx: float | None = None
         self._i = 0
@@ -179,8 +209,17 @@ class VisionStream:
                   and abs(feat.centroid_x - self._prev_cx) > self.move_thresh)
         self._prev_cx = feat.centroid_x
 
+        # Kneel/distress is independent of fall — only run when not currently falling.
+        kneel_out = self.kneel.update(feat) if not fall_out["fall"] else {
+            "kneel_state": self.kneel.state.value, "distress": False, "kneel_for": 0.0}
+
         inst = "fall" if fall_out["state"] == "on_ground" else classify_activity(feat, moving)
-        activity = "fall" if fall_out["fall"] else self._smoothed_activity(inst)
+        if fall_out["fall"]:
+            activity = "fall"
+        elif kneel_out["distress"]:
+            activity = "kneeling_distress"
+        else:
+            activity = refine_activity(self._smoothed_activity(inst), self.location)
 
         ev = Event.now(
             person_id=self.person_id, camera_id=self.camera_id,
@@ -191,7 +230,7 @@ class VisionStream:
         if self.embed_every and self._i % self.embed_every == 0:
             ev.embedding = embed(frame)
 
-        return ev, {**fall_out, "activity": activity, "landmarks": landmarks}
+        return ev, {**fall_out, **kneel_out, "activity": activity, "landmarks": landmarks}
 
 
 # ── Back-compat single-frame helper (no temporal state) ──────────────────────

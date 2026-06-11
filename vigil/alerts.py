@@ -35,10 +35,15 @@ def _record_alert(person_id: str, kind: str, severity: str, message: str, ts: da
 
 
 def maybe_alert(e: Event) -> bool:
-    """Reactive: fire on a confident fall. Returns True if an alert was raised."""
+    """Reactive: fire on a confident fall OR sustained kneeling. Returns True if raised."""
     if e.is_fall and e.confidence >= settings.fall_conf_threshold:
         msg = f"Possible fall detected — {e.ts:%H:%M} in the {e.location}. Call her?"
         _record_alert(e.person_id, "fall", "alert", msg, e.ts)
+        return True
+    if e.activity == "kneeling_distress":
+        msg = (f"Sustained kneeling on the floor — {e.ts:%H:%M} in the {e.location}. "
+               f"Possible distress; check on her.")
+        _record_alert(e.person_id, "distress", "notice", msg, e.ts)
         return True
     return False
 
