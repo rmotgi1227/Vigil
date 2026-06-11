@@ -13,6 +13,9 @@ psycopg[binary]>=3.2     # Postgres (OLTP)
 # --- agent ---
 anthropic>=0.40          # Claude: NL query + narration
 
+# --- alerts ---
+twilio>=9.0             # WhatsApp + voice call alerts on fall detection
+
 # --- utils ---
 python-dotenv>=1.0
 pydantic>=2.8
