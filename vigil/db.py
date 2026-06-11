@@ -50,6 +50,7 @@ def pg_conn():
         host=settings.pg_host, port=settings.pg_port,
         user=settings.pg_user, password=settings.pg_password,
         dbname=settings.pg_database,
+        sslmode=settings.pg_sslmode,
     )
 
 

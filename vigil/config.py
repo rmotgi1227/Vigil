@@ -21,9 +21,10 @@ class Settings:
     # Postgres
     pg_host: str = os.getenv("PG_HOST", "localhost")
     pg_port: int = int(os.getenv("PG_PORT", "5432"))
-    pg_user: str = os.getenv("PG_USER", "vigil")
-    pg_password: str = os.getenv("PG_PASSWORD", "vigil")
-    pg_database: str = os.getenv("PG_DATABASE", "vigil")
+    pg_user: str = os.getenv("PG_USER", "postgres")
+    pg_password: str = os.getenv("PG_PASSWORD", "")
+    pg_database: str = os.getenv("PG_DATABASE", "postgres")
+    pg_sslmode: str = os.getenv("PG_SSLMODE", "require")
 
     # Claude
     anthropic_key: str = os.getenv("ANTHROPIC_API_KEY", "")

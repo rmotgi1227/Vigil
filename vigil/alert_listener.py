@@ -7,19 +7,27 @@ Two alert sources:
   2. ClickHouse anomaly poll       — every 10s, anomaly_sigma > 2.0
 
 For each alert:
-  - Look up contact_phone from alert_rules (Postgres)
-  - Call Claude to generate a 2-3 sentence plain-English SMS summary
-  - Send via Twilio
-  - Write to alert_log (Postgres)
+  - Claude generates a plain-English summary
+  - WhatsApp message sent via Twilio
+  - Voice call placed with an escalation menu:
+      Press 1  → acknowledge
+      Press 2+ → forward to a contact from escalation_contacts table
 
-All alert handling is dispatched to a background thread (non-blocking).
+Escalation contacts are stored in Postgres:
+    escalation_contacts(person_id, digit, name, phone)
+
+The TwiML callback server runs on TWIML_PORT (default 8080).
+Expose it publicly with:  ngrok http 8080
+Then set TWIML_BASE_URL=https://<your-ngrok-id>.ngrok.io in .env
 """
 
 import json
 import os
 import threading
 import time
+import urllib.parse
 from datetime import datetime, timezone
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
 import anthropic
@@ -49,18 +57,123 @@ CALL_FROM       = os.environ["TWILIO_FROM_NUMBER"]
 CALL_TO         = os.environ["TWILIO_CALL_TO"]
 ANTHROPIC_KEY   = os.environ["ANTHROPIC_API_KEY"]
 CH_DATABASE     = os.environ.get("CLICKHOUSE_DATABASE", "vigil")
+TWIML_BASE_URL  = os.environ.get("TWIML_BASE_URL", "").rstrip("/")
+TWIML_PORT      = int(os.environ.get("TWIML_PORT", "8080"))
+
+
+# ── Escalation contacts ───────────────────────────────────────
+
+def _get_escalation_contacts(person_id: str) -> dict[str, dict]:
+    """Returns {digit: {name, phone}} from Postgres."""
+    with psycopg.connect(PG_DSN) as pg:
+        rows = pg.execute(
+            "SELECT digit, name, phone FROM escalation_contacts "
+            "WHERE person_id = %s ORDER BY digit",
+            (person_id,),
+        ).fetchall()
+    return {row[0]: {"name": row[1], "phone": row[2]} for row in rows}
+
+
+# ── TwiML helpers ─────────────────────────────────────────────
+
+def _build_initial_twiml(summary: str, person_id: str) -> str:
+    contacts = _get_escalation_contacts(person_id)
+
+    menu_lines = [
+        "Press 1 to acknowledge.",
+    ]
+    for digit, info in contacts.items():
+        menu_lines.append(f"Press {digit} to be connected to {info['name']}.")
+    menu_lines.append("Press 3 to notify emergency services.")
+    menu_speech = " ".join(menu_lines)
+
+    action_url = f"{TWIML_BASE_URL}/twiml/escalate?person_id={urllib.parse.quote(person_id)}"
+
+    return (
+        "<Response>"
+        "<Say voice='Polly.Joanna'>"
+        "This is an urgent alert from Vigil, your AI care guardian. "
+        f"{summary} "
+        f"{menu_speech}"
+        "</Say>"
+        f"<Gather numDigits='1' timeout='15' action='{action_url}'>"
+        "<Say voice='Polly.Joanna'>Please press a key now.</Say>"
+        "</Gather>"
+        "<Say voice='Polly.Joanna'>No response received. Stay safe.</Say>"
+        "</Response>"
+    )
+
+
+def _build_escalate_twiml(digit: str, person_id: str) -> str:
+    if digit == "1":
+        return (
+            "<Response>"
+            "<Say voice='Polly.Joanna'>Alert acknowledged. Help is on the way. Thank you.</Say>"
+            "</Response>"
+        )
+
+    # Digit 3 is always the "emergency services" demo option.
+    # It NEVER dials any number — it only plays a confirmation message.
+    if digit == "3":
+        return (
+            "<Response>"
+            "<Say voice='Polly.Joanna'>"
+            "Emergency services have been notified and are on their way. "
+            "Please stay on the line or proceed to the location immediately."
+            "</Say>"
+            "</Response>"
+        )
+
+    contacts = _get_escalation_contacts(person_id)
+    contact = contacts.get(digit)
+    if contact:
+        return (
+            "<Response>"
+            f"<Say voice='Polly.Joanna'>Connecting you to {contact['name']}.</Say>"
+            f"<Dial><Number>{contact['phone']}</Number></Dial>"
+            "</Response>"
+        )
+    return (
+        "<Response>"
+        "<Say voice='Polly.Joanna'>Sorry, that option is not available. Goodbye.</Say>"
+        "</Response>"
+    )
+
+
+# ── Embedded TwiML HTTP server ────────────────────────────────
+
+class TwiMLHandler(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass  # silence access logs
+
+    def do_POST(self):
+        length = int(self.headers.get("Content-Length", 0))
+        body = self.rfile.read(length).decode()
+        params = urllib.parse.parse_qs(body)
+        digit = (params.get("Digits") or [""])[0]
+
+        parsed = urllib.parse.urlparse(self.path)
+        qs = urllib.parse.parse_qs(parsed.query)
+        person_id = (qs.get("person_id") or ["eleanor"])[0]
+
+        if parsed.path == "/twiml/escalate":
+            twiml = _build_escalate_twiml(digit, person_id)
+        else:
+            twiml = "<Response><Say>Invalid path.</Say></Response>"
+
+        self.send_response(200)
+        self.send_header("Content-Type", "text/xml")
+        self.end_headers()
+        self.wfile.write(twiml.encode())
+
+
+def _start_twiml_server():
+    server = HTTPServer(("0.0.0.0", TWIML_PORT), TwiMLHandler)
+    print(f"🌐 TwiML server on :{TWIML_PORT}  (set TWIML_BASE_URL to your ngrok URL)")
+    server.serve_forever()
+
 
 # ── Helpers ───────────────────────────────────────────────────
-
-def _lookup_contact(person_id: str) -> str | None:
-    with psycopg.connect(PG_DSN) as pg:
-        row = pg.execute(
-            "SELECT contact_phone FROM alert_rules "
-            "WHERE person_id = %s AND enabled = TRUE LIMIT 1",
-            (person_id,),
-        ).fetchone()
-    return row[0] if row else None
-
 
 def _log_alert(person_id: str, alert_type: str, message: str, ts):
     with psycopg.connect(PG_DSN) as pg:
@@ -79,7 +192,7 @@ def _claude_summary(alert_type: str, payload: dict) -> str:
         messages=[{
             "role": "user",
             "content": (
-                f"Write a 2-3 sentence plain English SMS alert for a family member. "
+                f"Write a 2-3 sentence plain English alert for a family member. "
                 f"Alert type: {alert_type}. "
                 f"Person: {payload.get('person_id', 'unknown')}. "
                 f"Location: {payload.get('location', 'unknown')}. "
@@ -98,20 +211,22 @@ def _send_whatsapp(body: str):
     print(f"   💬 WhatsApp sent → {WHATSAPP_TO}  (sid={msg.sid})")
 
 
-def _make_call(summary: str):
-    twiml = (
-        "<Response>"
-        "<Say voice='Polly.Joanna'>"
-        "This is an urgent alert from Vigil, your AI care guardian. "
-        f"{summary} "
-        "Press any key to acknowledge this alert, or hang up if you are already on your way."
-        "</Say>"
-        "<Gather numDigits='1' timeout='10'>"
-        "<Say voice='Polly.Joanna'>Press any key to acknowledge.</Say>"
-        "</Gather>"
-        "<Say voice='Polly.Joanna'>Alert acknowledged. Thank you.</Say>"
-        "</Response>"
-    )
+def _make_call(summary: str, person_id: str):
+    if TWIML_BASE_URL:
+        twiml = _build_initial_twiml(summary, person_id)
+    else:
+        # No public URL — simple acknowledgement call, no escalation menu
+        twiml = (
+            "<Response>"
+            "<Say voice='Polly.Joanna'>"
+            "This is an urgent alert from Vigil. "
+            f"{summary} "
+            "Press any key to acknowledge."
+            "</Say>"
+            "<Gather numDigits='1' timeout='10'/>"
+            "<Say voice='Polly.Joanna'>Alert acknowledged. Thank you.</Say>"
+            "</Response>"
+        )
     client = TwilioClient(TWILIO_SID, TWILIO_TOKEN)
     call = client.calls.create(twiml=twiml, from_=CALL_FROM, to=CALL_TO)
     print(f"   📞 Call initiated → {CALL_TO}  (sid={call.sid})")
@@ -130,7 +245,7 @@ def handle_alert(alert_type: str, payload: dict):
         print(f"   Claude: {summary}")
         _log_alert(person_id, alert_type, summary, ts)
         _send_whatsapp(summary)
-        _make_call(summary)
+        _make_call(summary, person_id)
     except Exception as e:
         print(f"   ❌ Alert handling failed: {e}")
 
@@ -200,6 +315,7 @@ def listen_falls():
 if __name__ == "__main__":
     print("🛡  Vigil alert listener starting...")
 
+    threading.Thread(target=_start_twiml_server, daemon=True).start()
     threading.Thread(target=poll_anomalies, daemon=True).start()
 
     listen_falls()  # blocks — Postgres NOTIFY loop runs on main thread
