@@ -1,37 +1,49 @@
 """Alerting: fall (reactive) + anomaly (predictive).
 
-The fall path is the live-demo climax. The anomaly path is the ambitious,
-ClickHouse-powered "behavioral drift predicts a crisis" story.
+Two-DB story:
+  * ClickHouse owns the time-series of incidents (vigil.alerts).
+  * Postgres owns who to call (caregivers, notification_routes) and the
+    dispatch audit trail (dispatch_log). On every fired alert we resolve the
+    routes from PG, log dispatches there, and write a follow-up CH row so the
+    Hex feed reflects "Notified Sarah (daughter) via call".
 """
 from __future__ import annotations
 from datetime import datetime, timezone
 
 from .config import settings
 from .events import Event
-from .db import pg_conn, ch_client
+from .db import ch_client
+from .notify import dispatch_alert, format_dispatch
 
 
-def _record_alert(person_id: str, kind: str, severity: str, message: str, ts: datetime):
-    """Write alert to ClickHouse (primary), best-effort mirror to Postgres.
-
-    ClickHouse is the source of truth for the demo path (Hex + agent both read
-    from it). Postgres mirror is optional — if PG is down, the alert still
-    fires; we just log and move on.
-    """
+def _ch_insert_alert(person_id: str, kind: str, severity: str, message: str, ts: datetime):
     ch_client().insert(
         "alerts", [[person_id, ts, kind, severity, message]],
         column_names=["person_id", "ts", "kind", "severity", "message"],
     )
+
+
+def _record_alert(person_id: str, kind: str, severity: str, message: str, ts: datetime):
+    """Write the incident to CH, then resolve PG routes and dispatch."""
+    _ch_insert_alert(person_id, kind, severity, message, ts)
     try:
-        with pg_conn() as conn, conn.cursor() as cur:
-            cur.execute(
-                """INSERT INTO alerts (person_id, ts, kind, severity, message)
-                   VALUES (%s,%s,%s,%s,%s)""",
-                (person_id, ts, kind, severity, message),
-            )
-            conn.commit()
+        rows = dispatch_alert(person_id, severity, ts)
     except Exception as e:
-        print(f"[alerts] PG mirror failed (non-fatal): {e}")
+        print(f"[alerts] PG route lookup failed (non-fatal): {e}")
+        return
+    if not rows:
+        print(f"[alerts] no routes configured for {person_id}/{severity}")
+        return
+    for line in format_dispatch(rows):
+        print(line)
+    primary = rows[0]
+    if len(rows) > 1:
+        followup = (f"Notified {primary.caregiver_name} ({primary.relationship}) "
+                    f"via {primary.channel} — +{len(rows) - 1} secondary")
+    else:
+        followup = (f"Notified {primary.caregiver_name} ({primary.relationship}) "
+                    f"via {primary.channel}")
+    _ch_insert_alert(person_id, kind, "notice", followup, datetime.now(timezone.utc))
 
 
 def maybe_alert(e: Event) -> bool:
