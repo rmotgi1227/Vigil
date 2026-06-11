@@ -45,6 +45,9 @@ class PoseFeatures:
     visible: bool        # was a pose detected this frame?
     torso_visible: bool = True   # are BOTH shoulders AND hips in view? (False when
                                  # sitting at a desk with hips cut off → don't trust aspect)
+    knee_y: float = 0.0          # avg knee y; LARGER = lower in frame
+    ankle_y: float = 0.0         # avg ankle y; LARGER = lower in frame
+    legs_visible: bool = False   # both knees AND both ankles in view
 
 
 @dataclass
@@ -164,3 +167,99 @@ class FallDetector:
         return {"state": self.state.value, "fall": fired, "confidence": round(conf, 2),
                 "drop": round(drop, 3), "torso_angle": round(f.torso_angle, 1),
                 "offframe": False}
+
+
+# ── Kneel / distress detector ────────────────────────────────────────────────
+# A separate signal from falls. Kneeling on the floor for an extended period
+# (gardening, scrubbing, looking under a couch) is normal — but sustained
+# kneeling with no recovery, especially in odd places (bathroom, bedroom),
+# is a recognized eldercare distress signal: lost balance, can't get back up,
+# medication episode. We flag it as a SOFT alert ("notice") rather than the
+# hard fall alert.
+
+class KneelState(str, Enum):
+    NOT_KNEELING = "not_kneeling"
+    KNEELING = "kneeling"
+    DISTRESS = "distress"
+
+
+@dataclass
+class KneelConfig:
+    # Pose signature: knees pulled up toward hips (small knee→ankle gap means
+    # the lower leg is folded back), torso roughly upright.
+    knee_ankle_gap: float = 0.10     # |knee_y - ankle_y| LESS than this ⇒ kneeling
+    upright_angle: float = 35.0      # torso must be this vertical (rules out lying)
+    enter_sustain_s: float = 0.8     # must hold pose this long before "kneeling"
+                                     # (slow descent / tying shoes shouldn't snap-fire)
+    distress_seconds: float = 10.0   # kneeling this long ⇒ DISTRESS alert
+    exit_sustain_s: float = 1.0      # must be back upright this long before clearing
+    cooldown_s: float = 30.0         # don't re-fire within this window
+
+
+class KneelDetector:
+    """Stateful kneel→distress detector. One instance per stream."""
+
+    def __init__(self, config: KneelConfig | None = None):
+        self.cfg = config or KneelConfig()
+        self.state = KneelState.NOT_KNEELING
+        self._kneel_since: float | None = None     # when current kneel pose began
+        self._upright_since: float | None = None   # when standing back up began
+        self._last_distress_ts: float = -1e9
+
+    def reset(self):
+        self.state = KneelState.NOT_KNEELING
+        self._kneel_since = None
+        self._upright_since = None
+
+    def update(self, f: PoseFeatures) -> dict:
+        if not f.visible or not f.legs_visible:
+            # Don't change state on missing data — kneel/distress is sustained,
+            # a few lost frames shouldn't reset the timer.
+            return {"kneel_state": self.state.value, "distress": False,
+                    "kneel_for": 0.0}
+
+        kneel_pose = (abs(f.knee_y - f.ankle_y) <= self.cfg.knee_ankle_gap
+                      and f.torso_angle <= self.cfg.upright_angle)
+        fired = False
+        kneel_for = 0.0
+
+        if self.state == KneelState.NOT_KNEELING:
+            if kneel_pose:
+                if self._kneel_since is None:
+                    self._kneel_since = f.ts
+                elif f.ts - self._kneel_since >= self.cfg.enter_sustain_s:
+                    self.state = KneelState.KNEELING
+            else:
+                self._kneel_since = None
+
+        elif self.state == KneelState.KNEELING:
+            if not kneel_pose:
+                if self._upright_since is None:
+                    self._upright_since = f.ts
+                elif f.ts - self._upright_since >= self.cfg.exit_sustain_s:
+                    self.state = KneelState.NOT_KNEELING
+                    self._kneel_since = None
+                    self._upright_since = None
+            else:
+                self._upright_since = None
+                kneel_for = f.ts - (self._kneel_since if self._kneel_since is not None else f.ts)
+                if (kneel_for >= self.cfg.distress_seconds
+                        and f.ts - self._last_distress_ts >= self.cfg.cooldown_s):
+                    fired = True
+                    self._last_distress_ts = f.ts
+                    self.state = KneelState.DISTRESS
+
+        elif self.state == KneelState.DISTRESS:
+            if not kneel_pose:
+                if self._upright_since is None:
+                    self._upright_since = f.ts
+                elif f.ts - self._upright_since >= self.cfg.exit_sustain_s:
+                    self.state = KneelState.NOT_KNEELING
+                    self._kneel_since = None
+                    self._upright_since = None
+            else:
+                self._upright_since = None
+                kneel_for = f.ts - (self._kneel_since if self._kneel_since is not None else f.ts)
+
+        return {"kneel_state": self.state.value, "distress": fired,
+                "kneel_for": round(kneel_for, 2)}

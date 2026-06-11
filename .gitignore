@@ -1,6 +1,10 @@
 # env / secrets
 .env
 *.local
+hex/agent_cell_v2.py
+
+# claude code local state
+.claude/
 
 # python
 __pycache__/

@@ -22,6 +22,9 @@ import time
 import cv2
 from tqdm import tqdm
 
+import json
+import pathlib
+
 from .config import settings
 from .cv import VisionStream
 from .db import write_events
@@ -32,7 +35,8 @@ BATCH = 64
 
 
 def ingest_video(path: str, *, location: str = "living_room",
-                 person_id: str | None = None, sample_every: int = SAMPLE_EVERY) -> int:
+                 person_id: str | None = None, sample_every: int = SAMPLE_EVERY,
+                 caption: str | None = None) -> int:
     cap = cv2.VideoCapture(path)
     fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
     stream = VisionStream(person_id=person_id, location=location)
@@ -45,6 +49,8 @@ def ingest_video(path: str, *, location: str = "living_room",
             ts = (cap.get(cv2.CAP_PROP_POS_MSEC) / 1000.0) or (i / fps)
             ev, _ = stream.process(frame, ts)
             if ev:
+                if caption:
+                    ev.caption = caption
                 batch.append(ev)
                 maybe_alert(ev)
                 if len(batch) >= BATCH:
@@ -63,14 +69,17 @@ def ingest_webcam(*, location: str = "living_room", person_id: str | None = None
     instead — this one writes to the DB for the real demo.
     """
     cap = cv2.VideoCapture(0)
-    stream = VisionStream(person_id=person_id, location=location)
+    cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
+    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
+    stream = VisionStream(person_id=person_id, location=location, embed_every=60)
     batch, i = [], 0
+    WEBCAM_SAMPLE = 5
     print("[vigil] webcam live — move around; fake a fall to trigger an alert. 'q' to quit.")
     while True:
         ok, frame = cap.read()
         if not ok:
             break
-        if i % SAMPLE_EVERY == 0:
+        if i % WEBCAM_SAMPLE == 0:
             ev, dbg = stream.process(frame, time.monotonic())
             if ev:
                 batch.append(ev)
@@ -96,19 +105,30 @@ def main():
     ap.add_argument("--webcam", action="store_true", help="live webcam demo")
     ap.add_argument("--location", default="living_room")
     ap.add_argument("--person", default=settings.person_id)
+    ap.add_argument("--captions", help="JSON {clip_basename: caption} from "
+                    "scripts/precompute_captions.py — stamps each Event")
     args = ap.parse_args()
+
+    captions: dict[str, str] = {}
+    if args.captions:
+        captions = json.loads(pathlib.Path(args.captions).read_text())
+        print(f"[vigil] loaded {len(captions)} precomputed captions")
 
     if args.webcam:
         ingest_webcam(location=args.location, person_id=args.person)
     elif args.video:
-        n = ingest_video(args.video, location=args.location, person_id=args.person)
+        cap_text = captions.get(os.path.basename(args.video))
+        n = ingest_video(args.video, location=args.location,
+                         person_id=args.person, caption=cap_text)
         print(f"[vigil] {args.video}: {n} events")
     elif args.dir:
         clips = sorted(glob.glob(os.path.join(args.dir, "**/*.*"), recursive=True))
         clips = [c for c in clips if c.lower().endswith((".mp4", ".avi", ".mkv"))]
         total = 0
         for c in tqdm(clips, desc="clips"):
-            total += ingest_video(c, location=args.location, person_id=args.person)
+            cap_text = captions.get(os.path.basename(c))
+            total += ingest_video(c, location=args.location,
+                                  person_id=args.person, caption=cap_text)
         print(f"[vigil] {len(clips)} clips → {total} events")
     else:
         ap.error("one of --video / --dir / --webcam required")

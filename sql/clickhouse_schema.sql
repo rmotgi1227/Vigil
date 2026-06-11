@@ -69,6 +69,20 @@ SELECT
 FROM vigil.events
 GROUP BY person_id, hour, location;
 
+-- Alerts raised by the pipeline (falls + anomalies). Mirrors PG `alerts` so the
+-- alert path doesn't hard-depend on Postgres being up — Hex + the agent read
+-- from here. PG `alerts` stays as the OLTP record of truth.
+CREATE TABLE IF NOT EXISTS vigil.alerts
+(
+    person_id  LowCardinality(String),
+    ts         DateTime64(3),
+    kind       LowCardinality(String),    -- 'fall' | 'anomaly'
+    severity   LowCardinality(String),    -- 'alert' | 'notice'
+    message    String
+)
+ENGINE = MergeTree
+ORDER BY (person_id, ts);
+
 -- ── Baseline + anomaly query (run this in the agent / Hex) ───────────────────
 -- 30-day baseline per activity vs today. >2 std dev = flag. This is THE demo query.
 --
